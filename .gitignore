@@ -26,6 +26,7 @@ venv/
 !/samples/open_meteo_forecast.json
 
 logs/
+backups/
 *.lock
 *.pid
 

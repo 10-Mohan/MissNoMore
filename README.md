@@ -214,6 +214,22 @@ py backend\scripts\simulate_polling.py --days 7
 The collector writes to `logs\collector.log` and ignores concurrent instances.
 The request counter and snapshots are local SQLite files ignored by Git.
 
+On each non-dry-run `--due` wake, the collector makes a SQLite online backup
+before polling, while holding the same collector lock. Automatic backups are
+integrity-checked and stored in `backups\automatic\`; only the latest seven
+automatic backups are retained. Other/manual backups are not pruned. A backup
+failure is logged and does not prevent train collection.
+
+Check local collector health without making API calls:
+
+```powershell
+py backend\scripts\health.py
+```
+
+The report includes recent train/weather fetches, RailRadar usage, errors,
+backup freshness/integrity, due runs, and observed-day coverage for tracked
+train/station pairs.
+
 Run a single collection cycle after creating the train catalog:
 
 ```powershell

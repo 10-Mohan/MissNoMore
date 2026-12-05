@@ -1,5 +1,6 @@
 import argparse
 import logging
+import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +30,7 @@ from app.collector import (
     select_due_runs,
 )
 from app.database import engine
+from app.database_backup import DatabaseBackupError, backup_database_if_due
 from app.railradar import (
     AUTOMATIC_DAILY_REQUEST_LIMIT,
     DAILY_REQUEST_LIMIT,
@@ -217,6 +219,30 @@ def run_due(
     return 1 if failures or missing_catalog else 0
 
 
+def run_due_with_backup(
+    client: RailRadarClient,
+    train_numbers: list[str],
+    logger: logging.Logger,
+    *,
+    dry_run: bool = False,
+) -> int:
+    if not dry_run:
+        try:
+            backup_path = backup_database_if_due()
+            if backup_path is not None:
+                logger.info("Automatic database backup created: %s", backup_path)
+        except (DatabaseBackupError, OSError, sqlite3.Error) as error:
+            logger.error(
+                "Automatic database backup failed; train collection will continue: %s",
+                error,
+            )
+
+    result = run_due(client, train_numbers, logger, dry_run=dry_run)
+    if not dry_run:
+        collect_weather_after_train(logger)
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fog Mode train delay collector.")
     modes = parser.add_mutually_exclusive_group()
@@ -255,10 +281,12 @@ def main() -> int:
             if args.refresh_catalog:
                 return 1 if refresh_catalog(client, train_numbers, logger) else 0
             if args.due:
-                result = run_due(client, train_numbers, logger, dry_run=args.dry_run)
-                if not args.dry_run:
-                    collect_weather_after_train(logger)
-                return result
+                return run_due_with_backup(
+                    client,
+                    train_numbers,
+                    logger,
+                    dry_run=args.dry_run,
+                )
 
             session_factory = sessionmaker(bind=engine, expire_on_commit=False)
             failures = 0
