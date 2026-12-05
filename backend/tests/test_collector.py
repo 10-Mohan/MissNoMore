@@ -141,6 +141,7 @@ def train_details_fixture() -> bytes:
             "data": {
                 "train": {
                     "number": FIXTURE_TRAIN_NUMBER,
+                    "name": "Fixture Express",
                     "runDays": ["mon", "fri"],
                     "source": {"code": "AAA"},
                 },
@@ -694,12 +695,49 @@ class CollectorTests(unittest.TestCase):
         )
 
         cached_train = load_train_catalog(catalog_path)[FIXTURE_TRAIN_NUMBER]
+        self.assertEqual(cached_train["trainName"], "Fixture Express")
         self.assertEqual(cached_train["runDays"], ["mon", "fri"])
         self.assertEqual(len(cached_train["schedule"]), 4)
         stations = json.loads(stations_path.read_text(encoding="utf-8"))
         codes = [station["code"] for station in stations]
         self.assertEqual(len(codes), len(set(codes)))
         client.get_train.assert_called_once()
+
+    def test_train_details_refreshes_cached_entry_when_name_is_missing(self) -> None:
+        client = Mock(spec=RailRadarClient)
+        client.get_train.return_value = train_details_fixture()
+        catalog_path = Path(self.temp_dir.name) / "train_catalog.json"
+        stations_path = Path(self.temp_dir.name) / "stations.json"
+        catalog_path.write_text(
+            json.dumps(
+                {
+                    FIXTURE_TRAIN_NUMBER: {
+                        "trainNumber": FIXTURE_TRAIN_NUMBER,
+                        "runDays": ["mon", "fri"],
+                        "sourceCode": "AAA",
+                        "schedule": [],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        self.assertTrue(
+            cache_train_details(
+                client,
+                FIXTURE_TRAIN_NUMBER,
+                catalog_path=catalog_path,
+                stations_path=stations_path,
+            )
+        )
+
+        cached_train = load_train_catalog(catalog_path)[FIXTURE_TRAIN_NUMBER]
+        self.assertEqual(cached_train["trainName"], "Fixture Express")
+        client.get_train.assert_called_once_with(
+            FIXTURE_TRAIN_NUMBER,
+            use_cache=True,
+            automatic=False,
+        )
 
     def test_completed_run_state_persists_and_suppresses_future_polling(self) -> None:
         data = json.loads(cached_live_fixture())["data"]

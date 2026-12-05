@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from .collector import (
     TRAIN_CATALOG_PATH,
     TRAIN_LIST_PATH,
+    cached_train_name,
     load_train_catalog,
     load_train_numbers,
 )
@@ -31,6 +32,7 @@ class TrackedStation(BaseModel):
 
 class TrackedTrain(BaseModel):
     train_number: str
+    train_name: str
     running_days: list[str]
     stations: list[TrackedStation]
 
@@ -198,6 +200,7 @@ def _tracked_trains_from_catalog(
         tracked.append(
             {
                 "train_number": train_number,
+                "train_name": cached_train_name(train, train_number),
                 "running_days": run_days,
                 "stations": stations,
             }

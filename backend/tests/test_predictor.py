@@ -434,6 +434,8 @@ class PredictorTests(unittest.TestCase):
             prediction_time=PREDICTION_TIME,
         )
 
+        self.assertEqual(result["first_train"]["train_name"], "1")
+        self.assertEqual(result["second_train"]["train_name"], "2")
         self.assertEqual(result["first_train"]["source_departure_date"], "2026-12-04")
         self.assertEqual(
             result["first_train"]["boarding_at"],
@@ -446,6 +448,32 @@ class PredictorTests(unittest.TestCase):
         self.assertEqual(result["risk_level"], "unknown")
         self.assertIsNone(result["weather_forecasts"]["first_train_arrival"])
         self.assertFalse(result["weather_forecasts"]["effect_applied"])
+
+    def test_connection_and_alternatives_return_cached_train_names(self) -> None:
+        catalog = _alternative_catalog()
+        catalog["1"] = {**catalog["1"], "trainName": "Fixture First"}
+        catalog["2"] = {**catalog["2"], "trainName": "Fixture Second"}
+        catalog["4"] = {**catalog["4"], "trainName": "Fixture Later"}
+
+        result = check_journey(
+            self.connection,
+            catalog,
+            first_train="1",
+            boarding_station="BOARD",
+            change_station="CHANGE",
+            second_train="2",
+            destination="DEST",
+            boarding_date=date(2026, 12, 5),
+            minimum_transfer_minutes=30,
+            prediction_time=datetime.fromisoformat("2026-12-04T18:00:00+05:30"),
+            include_alternatives=True,
+        )
+
+        self.assertEqual(result["first_train"]["train_name"], "Fixture First")
+        self.assertEqual(result["second_train"]["train_name"], "Fixture Second")
+        later = result["alternatives"]["later_second_trains"]["unknown_risk_options"]
+        self.assertEqual(later[0]["train_number"], "4")
+        self.assertEqual(later[0]["train_name"], "Fixture Later")
 
     def test_running_day_and_station_order_are_validated(self) -> None:
         invalid_days = {
@@ -532,6 +560,10 @@ class PredictorTests(unittest.TestCase):
         self.assertEqual(later["known_risk_options"], [])
         self.assertEqual(
             [option["train_number"] for option in later["unknown_risk_options"]],
+            ["4", "3"],
+        )
+        self.assertEqual(
+            [option["train_name"] for option in later["unknown_risk_options"]],
             ["4", "3"],
         )
         overnight = later["unknown_risk_options"][1]

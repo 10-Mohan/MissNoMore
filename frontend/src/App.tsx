@@ -47,6 +47,7 @@ function isTrackedTrainList(value: unknown): value is TrackedTrain[] {
         if (
           !isRecord(train) ||
           typeof train.train_number !== "string" ||
+          typeof train.train_name !== "string" ||
           !Array.isArray(train.running_days) ||
           !Array.isArray(train.stations)
         ) {
@@ -181,6 +182,12 @@ function stationLabel(station: TrackedStation): string {
   return `${station.name} (${station.code})`;
 }
 
+function trainLabel(trainNumber: string, trainName: string): string {
+  return trainName && trainName !== trainNumber
+    ? `${trainNumber} · ${trainName}`
+    : trainNumber;
+}
+
 function EstimatePanel({
   title,
   estimate,
@@ -263,7 +270,7 @@ function AlternativeCard({
   return (
     <article className="alternative-card">
       <div className="alternative-heading">
-        <h5>Train {option.train_number}</h5>
+        <h5>{trainLabel(option.train_number, option.train_name)}</h5>
         <span className={`risk-badge risk--${option.risk_level}`}>
           {riskLabel(option.risk_level)}
         </span>
@@ -281,7 +288,11 @@ function AlternativeCard({
       </p>
       {direction === "earlier" && (
         <p>
-          Then train {result.second_train.train_number} departs{" "}
+          Then train{" "}
+          {trainLabel(
+            result.second_train.train_number,
+            result.second_train.train_name,
+          )}{" "}
           {result.second_train.change_station} at{" "}
           <time dateTime={result.second_train.change_departure_at}>
             {formatDateTime(result.second_train.change_departure_at)}
@@ -441,7 +452,13 @@ function JourneyResultCard({
 
       <div className="legs-grid">
         <section className="leg-panel">
-          <p className="eyebrow">First train · {result.first_train.train_number}</p>
+          <p className="eyebrow">
+            First train ·{" "}
+            {trainLabel(
+              result.first_train.train_number,
+              result.first_train.train_name,
+            )}
+          </p>
           <h3>{result.first_train.boarding_station} to {result.first_train.change_station}</h3>
           <p>
             Source departure date: <strong>{result.first_train.source_departure_date}</strong>
@@ -465,7 +482,13 @@ function JourneyResultCard({
         </section>
 
         <section className="leg-panel">
-          <p className="eyebrow">Second train · {result.second_train.train_number}</p>
+          <p className="eyebrow">
+            Second train ·{" "}
+            {trainLabel(
+              result.second_train.train_number,
+              result.second_train.train_name,
+            )}
+          </p>
           <h3>{result.second_train.change_station} to {result.second_train.destination}</h3>
           <p>
             Source departure date: <strong>{result.second_train.source_departure_date}</strong>
@@ -788,7 +811,7 @@ export default function App() {
                     <option value="">Choose a tracked train</option>
                     {trains.map((train) => (
                       <option key={train.train_number} value={train.train_number}>
-                        {train.train_number}
+                        {trainLabel(train.train_number, train.train_name)}
                       </option>
                     ))}
                   </select>
@@ -850,7 +873,7 @@ export default function App() {
                     <option value="">Choose a tracked train</option>
                     {trains.map((train) => (
                       <option key={train.train_number} value={train.train_number}>
-                        {train.train_number}
+                        {trainLabel(train.train_number, train.train_name)}
                       </option>
                     ))}
                   </select>

@@ -5,6 +5,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
+from .collector import cached_train_name
 from .delay_predictor import (
     MINIMUM_HISTORY_SAMPLES,
     DelayEstimate,
@@ -206,6 +207,7 @@ def check_journey(
         "valid": True,
         "first_train": {
             "train_number": first_train,
+            "train_name": cached_train_name(first, first_train),
             "source_departure_date": first_source_date.isoformat(),
             "boarding_station": boarding_station,
             "boarding_at": first_boarding_at.isoformat(),
@@ -215,6 +217,7 @@ def check_journey(
         },
         "second_train": {
             "train_number": second_train,
+            "train_name": cached_train_name(second, second_train),
             "source_departure_date": second_source_date.isoformat(),
             "change_station": change_station,
             "change_departure_at": second_departure_at.isoformat(),
@@ -430,6 +433,7 @@ def _later_second_train_options(
                     departure_at=departure_at,
                     arrival_station=destination,
                     arrival_at=arrival_at,
+                    candidate_name=cached_train_name(train, candidate_number),
                     destination_arrival_at=arrival_at,
                     original_destination_arrival_at=original_destination_arrival_at,
                     scheduled_buffer=int(wait_minutes),
@@ -537,6 +541,7 @@ def _earlier_first_train_options(
                         departure_at=boarding_at,
                         arrival_station=change_station,
                         arrival_at=arrival_at,
+                        candidate_name=cached_train_name(train, candidate_number),
                         destination_arrival_at=original_destination_arrival_at,
                         original_destination_arrival_at=original_destination_arrival_at,
                         scheduled_buffer=int(wait_minutes),
@@ -557,6 +562,7 @@ def _candidate_result(
     departure_at: datetime,
     arrival_station: str,
     arrival_at: datetime,
+    candidate_name: str,
     destination_arrival_at: datetime,
     original_destination_arrival_at: datetime,
     scheduled_buffer: int,
@@ -581,6 +587,7 @@ def _candidate_result(
     )
     return {
         "train_number": candidate_number,
+        "train_name": candidate_name,
         "source_departure_date": source_date.isoformat(),
         "departure_station": departure_station,
         "departure_at": departure_at.isoformat(),

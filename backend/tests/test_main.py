@@ -51,6 +51,7 @@ class TrackedTrainsEndpointTests(unittest.TestCase):
         result = _tracked_trains_from_catalog(["12417"], catalog)
 
         self.assertEqual(result[0]["train_number"], "12417")
+        self.assertEqual(result[0]["train_name"], "12417")
         self.assertEqual(result[0]["running_days"], ["mon", "wed"])
         self.assertEqual(
             [station["code"] for station in result[0]["stations"]],
@@ -58,6 +59,30 @@ class TrackedTrainsEndpointTests(unittest.TestCase):
         )
         self.assertEqual(result[0]["stations"][0]["departure"], "06:00")
         self.assertIsNone(result[0]["stations"][0]["arrival"])
+
+    def test_returns_catalog_train_name_when_available(self) -> None:
+        catalog = {
+            "12417": {
+                "trainName": "Fixture Express",
+                "runDays": ["mon"],
+                "schedule": [
+                    {
+                        "sequence": 1,
+                        "stationCode": "ALJN",
+                        "stationName": "Aligarh Jn",
+                        "isHalt": True,
+                        "arrival": None,
+                        "arrivalDay": None,
+                        "departure": "06:00",
+                        "departureDay": 1,
+                    }
+                ],
+            }
+        }
+
+        result = _tracked_trains_from_catalog(["12417"], catalog)
+
+        self.assertEqual(result[0]["train_name"], "Fixture Express")
 
     def test_missing_tracked_train_fails_explicitly(self) -> None:
         with self.assertRaisesRegex(ValueError, "12417 has no cached details"):

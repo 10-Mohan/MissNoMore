@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import case, func, inspect, or_, text
@@ -332,6 +332,11 @@ def load_train_catalog(path: Path = TRAIN_CATALOG_PATH) -> dict[str, dict[str, A
     return value
 
 
+def cached_train_name(train: Mapping[str, Any], train_number: str) -> str:
+    name = train.get("trainName")
+    return name.strip() if isinstance(name, str) and name.strip() else train_number
+
+
 def parse_train_details(train_number: str, response_body: bytes) -> dict[str, Any]:
     envelope = json.loads(response_body)
     data = envelope.get("data") if isinstance(envelope, dict) else None
@@ -345,6 +350,7 @@ def parse_train_details(train_number: str, response_body: bytes) -> dict[str, An
     source = train.get("source")
     if not isinstance(source, dict) or not isinstance(source.get("code"), str):
         raise ValueError("Train details response is missing the source station code.")
+    name = train.get("name")
 
     schedule: list[dict[str, Any]] = []
     for stop in route:
@@ -367,6 +373,7 @@ def parse_train_details(train_number: str, response_body: bytes) -> dict[str, An
         )
     return {
         "trainNumber": train_number,
+        "trainName": name.strip() if isinstance(name, str) and name.strip() else None,
         "runDays": [str(day).lower() for day in train["runDays"]],
         "sourceCode": source["code"],
         "schedule": schedule,
@@ -383,7 +390,13 @@ def cache_train_details(
     automatic: bool = False,
 ) -> bool:
     catalog = load_train_catalog(catalog_path)
-    if train_number in catalog and not force:
+    cached_name = catalog.get(train_number, {}).get("trainName")
+    if (
+        train_number in catalog
+        and not force
+        and isinstance(cached_name, str)
+        and cached_name.strip()
+    ):
         return False
 
     response_body = client.get_train(

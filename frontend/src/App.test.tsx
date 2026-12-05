@@ -13,6 +13,7 @@ import type { JourneyResult, TrackedTrain } from "./types";
 const trackedTrains: TrackedTrain[] = [
   {
     train_number: "12417",
+    train_name: "Fixture First",
     running_days: ["sun"],
     stations: [
       {
@@ -37,6 +38,7 @@ const trackedTrains: TrackedTrain[] = [
   },
   {
     train_number: "12004",
+    train_name: "Fixture Second",
     running_days: ["sun"],
     stations: [
       {
@@ -81,22 +83,55 @@ function estimate(eventType: "arrival" | "departure", sampleCount = 0) {
 function journeyResult({
   shortBuffer = false,
   searched = false,
+  withNamedAlternative = false,
 }: {
   shortBuffer?: boolean;
   searched?: boolean;
+  withNamedAlternative?: boolean;
 } = {}): JourneyResult {
   const reason = "No local-catalog train met the constraints.";
-  const group = {
+  const emptyGroup = {
     known_risk_options: [],
     unknown_risk_options: [],
     omitted_known_risk_count: 0,
     omitted_unknown_risk_count: 0,
     reason: searched ? reason : "Search was not triggered.",
   };
+  const laterGroup = {
+    known_risk_options: [],
+    unknown_risk_options: withNamedAlternative
+      ? [
+          {
+            train_number: "15566",
+            train_name: "Fixture Alternative",
+            source_departure_date: "2026-12-06",
+            departure_station: "CHANGE",
+            departure_at: "2026-12-06T13:00:00+05:30",
+            arrival_station: "DEST",
+            arrival_at: "2026-12-06T14:30:00+05:30",
+            destination_arrival_at: "2026-12-06T14:30:00+05:30",
+            scheduled_buffer_minutes: 60,
+            change_in_destination_arrival_minutes: 30,
+            sample_counts: {
+              first_train_arrival: 0,
+              second_train_departure: 0,
+            },
+            confidence: "insufficient",
+            miss_probability_percent: "unknown" as const,
+            risk_level: "unknown",
+            seat_availability: "not checked",
+          },
+        ]
+      : [],
+    omitted_known_risk_count: 0,
+    omitted_unknown_risk_count: 0,
+    reason: searched && !withNamedAlternative ? reason : null,
+  };
   return {
     valid: true,
     first_train: {
       train_number: "12417",
+      train_name: "Fixture First",
       source_departure_date: "2026-12-06",
       boarding_station: "BOARD",
       boarding_at: "2026-12-06T10:00:00+05:30",
@@ -106,6 +141,7 @@ function journeyResult({
     },
     second_train: {
       train_number: "12004",
+      train_name: "Fixture Second",
       source_departure_date: "2026-12-06",
       change_station: "CHANGE",
       change_departure_at: "2026-12-06T12:14:00+05:30",
@@ -131,8 +167,8 @@ function journeyResult({
       requested: false,
       triggered_by: shortBuffer ? ["scheduled_buffer_below_minimum"] : [],
       search_scope: "Cached tracked trains only.",
-      later_second_trains: group,
-      earlier_first_trains: group,
+      later_second_trains: laterGroup,
+      earlier_first_trains: emptyGroup,
       reason: searched ? reason : null,
     },
   };
@@ -238,6 +274,22 @@ describe("journey result UI", () => {
       screen.getAllByText("No local-catalog train met the constraints.").length,
     ).toBeGreaterThan(0);
     expect(screen.getByText(/Only tracked trains are searched/)).toBeInTheDocument();
+  });
+
+  it("shows catalog names in train choices, journey legs, and alternatives", async () => {
+    await submitJourney(journeyResult({ searched: true, withNamedAlternative: true }));
+
+    expect(
+      screen.getAllByRole("option", { name: "12417 · Fixture First" }),
+    ).toHaveLength(2);
+    expect(
+      screen.getAllByRole("option", { name: "12004 · Fixture Second" }),
+    ).toHaveLength(2);
+    expect(screen.getByText("First train · 12417 · Fixture First")).toBeInTheDocument();
+    expect(screen.getByText("Second train · 12004 · Fixture Second")).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: "15566 · Fixture Alternative" }),
+    ).toBeInTheDocument();
   });
 
   it("shows a clear backend-offline state when the catalog request fails", async () => {

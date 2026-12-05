@@ -10,6 +10,7 @@ export interface TrackedStation {
 
 export interface TrackedTrain {
   train_number: string;
+  train_name: string;
   running_days: string[];
   stations: TrackedStation[];
 }
@@ -43,6 +44,7 @@ export interface WeatherForecast {
 
 export interface JourneyAlternative {
   train_number: string;
+  train_name: string;
   source_departure_date: string;
   departure_station: string;
   departure_at: string;
@@ -73,6 +75,7 @@ export interface JourneyResult {
   valid: boolean;
   first_train: {
     train_number: string;
+    train_name: string;
     source_departure_date: string;
     boarding_station: string;
     boarding_at: string;
@@ -82,6 +85,7 @@ export interface JourneyResult {
   };
   second_train: {
     train_number: string;
+    train_name: string;
     source_departure_date: string;
     change_station: string;
     change_departure_at: string;
