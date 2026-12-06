@@ -124,14 +124,16 @@ function formatArrivalChange(value: number): string {
 }
 
 function formatDuration(minutes: number): string {
-  const hours = Math.floor(minutes / 60);
-  const remainingMinutes = minutes % 60;
+  const sign = minutes < 0 ? "-" : "";
+  const total = Math.abs(minutes);
+  const hours = Math.floor(total / 60);
+  const remainingMinutes = total % 60;
   if (hours === 0) {
-    return `${remainingMinutes} min`;
+    return `${sign}${remainingMinutes} min`;
   }
   return remainingMinutes === 0
-    ? `${hours} hr`
-    : `${hours} hr ${remainingMinutes} min`;
+    ? `${sign}${hours} hr`
+    : `${sign}${hours} hr ${remainingMinutes} min`;
 }
 
 function formatDelay(value: number | null): string {
@@ -427,11 +429,25 @@ function JourneyResultCard({
 
       {!result.scheduled_buffer_meets_minimum && (
         <div className="prominent-warning" role="alert">
-          <strong>Scheduled connection is below your minimum</strong>
-          <span>
-            Only {formatDuration(result.scheduled_buffer_minutes)} between trains;
-            your minimum is {formatDuration(result.minimum_transfer_minutes)}.
-          </span>
+          {result.scheduled_buffer_minutes < 0 ? (
+            <>
+              <strong>This connection doesn't work on schedule</strong>
+              <span>
+                The second train leaves{" "}
+                {formatDuration(Math.abs(result.scheduled_buffer_minutes))} before
+                you arrive.
+              </span>
+            </>
+          ) : (
+            <>
+              <strong>Scheduled connection is below your minimum</strong>
+              <span>
+                Only {formatDuration(result.scheduled_buffer_minutes)} between
+                trains; your minimum is{" "}
+                {formatDuration(result.minimum_transfer_minutes)}.
+              </span>
+            </>
+          )}
         </div>
       )}
 
