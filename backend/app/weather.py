@@ -13,9 +13,12 @@ from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 from .database import DATABASE_PATH, PROJECT_ROOT
+from .database_backup import DatabaseBackupError, backup_database_to_path
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 WEATHER_INTERVAL = timedelta(hours=6)
+WEATHER_RETRY_BASE = timedelta(minutes=30)
+WEATHER_RETRY_MAX = timedelta(hours=6)
 FORECAST_HOURS = 72
 IST = ZoneInfo("Asia/Kolkata")
 HOURLY_VARIABLES = (
@@ -45,7 +48,9 @@ CREATE TABLE IF NOT EXISTS weather_collection_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     last_attempted_at TEXT,
     last_success_at TEXT,
-    last_error TEXT
+    last_error TEXT,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT
 );
 INSERT OR IGNORE INTO weather_collection_state (id) VALUES (1);
 """
@@ -151,20 +156,44 @@ def ensure_weather_schema_locked(database_path: Path = DATABASE_PATH) -> Path | 
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             )
         }
-    if {"weather_forecasts", "weather_collection_state"} <= existing:
+        state_columns = (
+            {
+                row[1]
+                for row in connection.execute(
+                    "PRAGMA table_info(weather_collection_state)"
+                )
+            }
+            if "weather_collection_state" in existing
+            else set()
+        )
+    missing_state_columns = (
+        {"consecutive_failures", "next_attempt_at"} - state_columns
+        if "weather_collection_state" in existing
+        else set()
+    )
+    missing_tables = not {
+        "weather_forecasts",
+        "weather_collection_state",
+    } <= existing
+    if not missing_tables and not missing_state_columns:
         return None
 
     backup_path = _weather_backup_path(database_path)
-    if backup_path.exists():
-        raise FileExistsError(f"Refusing to overwrite backup: {backup_path}")
-    with closing(sqlite3.connect(database_path)) as source:
-        with closing(sqlite3.connect(backup_path)) as destination:
-            source.backup(destination)
-            destination.commit()
+    backup_database_to_path(database_path, backup_path)
 
     with closing(sqlite3.connect(database_path)) as connection:
         try:
-            connection.executescript("BEGIN IMMEDIATE;\n" + WEATHER_SCHEMA + "\nCOMMIT;")
+            connection.executescript("BEGIN IMMEDIATE;\n" + WEATHER_SCHEMA)
+            for column, definition in (
+                ("consecutive_failures", "INTEGER NOT NULL DEFAULT 0"),
+                ("next_attempt_at", "TEXT"),
+            ):
+                if column in missing_state_columns:
+                    connection.execute(
+                        f"ALTER TABLE weather_collection_state "
+                        f"ADD COLUMN {column} {definition}"
+                    )
+            connection.commit()
         except sqlite3.Error:
             connection.rollback()
             raise
@@ -197,11 +226,17 @@ def collect_weather_locked(
             raise WeatherCollectionError("No halt stations with coordinates were found.")
         request = fetcher or fetch_open_meteo
         response_body = request(stations)
-        fetched_at = _utc_now(None)
+        fetched_at = _utc_now(now)
         rows = parse_weather_response(response_body, stations, fetched_at)
         stored = _store_forecasts(database_path, rows, fetched_at)
-    except (OSError, ValueError, sqlite3.Error, WeatherCollectionError) as error:
-        _record_weather_error(database_path, str(error))
+    except (
+        DatabaseBackupError,
+        OSError,
+        ValueError,
+        sqlite3.Error,
+        WeatherCollectionError,
+    ) as error:
+        _record_weather_error(database_path, str(error), attempted_at)
         raise
 
     return WeatherCollectionResult(
@@ -223,7 +258,13 @@ def collect_weather_after_train(logger: logging.Logger) -> None:
                 result.rows_stored,
                 result.requests_made,
             )
-    except (OSError, ValueError, sqlite3.Error, WeatherCollectionError) as error:
+    except (
+        DatabaseBackupError,
+        OSError,
+        ValueError,
+        sqlite3.Error,
+        WeatherCollectionError,
+    ) as error:
         logger.error(
             "Weather collection failed; train collection is unaffected: %s",
             error,
@@ -384,14 +425,31 @@ def _claim_weather_attempt(
         connection.row_factory = sqlite3.Row
         connection.execute("BEGIN IMMEDIATE")
         state = connection.execute(
-            "SELECT last_attempted_at FROM weather_collection_state WHERE id = 1"
+            """SELECT last_attempted_at, last_success_at, last_error,
+                      consecutive_failures, next_attempt_at
+               FROM weather_collection_state WHERE id = 1"""
         ).fetchone()
         if state is None:
             raise WeatherCollectionError("Weather collection state is not initialized.")
-        if not force and state["last_attempted_at"]:
-            previous = _parse_aware_time(state["last_attempted_at"], "last_attempted_at")
+        if not force:
             current = _parse_aware_time(attempted_at, "attempted_at")
-            if current - previous < WEATHER_INTERVAL:
+            next_attempt_at = state["next_attempt_at"]
+            if next_attempt_at:
+                next_attempt = _parse_aware_time(next_attempt_at, "next_attempt_at")
+            elif state["last_attempted_at"]:
+                previous = _parse_aware_time(
+                    state["last_attempted_at"],
+                    "last_attempted_at",
+                )
+                interval = (
+                    WEATHER_RETRY_BASE
+                    if state["last_error"]
+                    else WEATHER_INTERVAL
+                )
+                next_attempt = previous + interval
+            else:
+                next_attempt = None
+            if next_attempt is not None and current < next_attempt:
                 connection.rollback()
                 return False
         connection.execute(
@@ -425,8 +483,15 @@ def _store_forecasts(
             stored = connection.total_changes - before
             connection.execute(
                 """UPDATE weather_collection_state
-                   SET last_success_at = ?, last_error = NULL WHERE id = 1""",
-                (fetched_at,),
+                   SET last_success_at = ?, last_error = NULL,
+                       consecutive_failures = 0, next_attempt_at = ?
+                   WHERE id = 1""",
+                (
+                    fetched_at,
+                    (
+                        datetime.fromisoformat(fetched_at) + WEATHER_INTERVAL
+                    ).isoformat(),
+                ),
             )
             connection.commit()
         except sqlite3.Error:
@@ -435,11 +500,31 @@ def _store_forecasts(
     return stored
 
 
-def _record_weather_error(database_path: Path, error_message: str) -> None:
+def _record_weather_error(
+    database_path: Path,
+    error_message: str,
+    attempted_at: str,
+) -> None:
     with closing(sqlite3.connect(database_path)) as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("BEGIN IMMEDIATE")
+        state = connection.execute(
+            "SELECT consecutive_failures FROM weather_collection_state WHERE id = 1"
+        ).fetchone()
+        failure_count = (state["consecutive_failures"] if state else 0) + 1
+        retry_seconds = min(
+            WEATHER_RETRY_BASE.total_seconds() * 2 ** (failure_count - 1),
+            WEATHER_RETRY_MAX.total_seconds(),
+        )
+        next_attempt = (
+            _parse_aware_time(attempted_at, "attempted_at")
+            + timedelta(seconds=retry_seconds)
+        ).isoformat()
         connection.execute(
-            "UPDATE weather_collection_state SET last_error = ? WHERE id = 1",
-            (error_message,),
+            """UPDATE weather_collection_state SET
+               last_error = ?, consecutive_failures = ?, next_attempt_at = ?
+               WHERE id = 1""",
+            (error_message, failure_count, next_attempt),
         )
         connection.commit()
 

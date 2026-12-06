@@ -52,12 +52,31 @@ def backup_database_if_due(
         _prune_automatic_backups(backup_directory)
         return None
 
+    backup_database_to_path(database_path, destination_path, overwrite=True)
+    _prune_automatic_backups(backup_directory)
+    return destination_path
+
+
+def backup_database_to_path(
+    database_path: Path,
+    destination_path: Path,
+    *,
+    overwrite: bool = False,
+) -> Path:
+    if not database_path.is_file():
+        raise DatabaseBackupError(f"Database does not exist: {database_path}")
+    if database_path.resolve() == destination_path.resolve():
+        raise DatabaseBackupError("Backup destination must differ from the database.")
+    if destination_path.exists() and not overwrite:
+        raise FileExistsError(f"Refusing to overwrite backup: {destination_path}")
+
+    destination_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            prefix=f".{backup_date}.",
+            prefix=f".{destination_path.stem}.",
             suffix=".tmp",
-            dir=backup_directory,
+            dir=destination_path.parent,
             delete=False,
         ) as temporary_file:
             temporary_path = Path(temporary_file.name)
@@ -80,7 +99,6 @@ def backup_database_if_due(
             raise DatabaseBackupError(
                 f"SQLite integrity check failed for {destination_path}."
             )
-        _prune_automatic_backups(backup_directory)
         return destination_path
     except DatabaseBackupError:
         raise

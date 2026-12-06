@@ -1,8 +1,12 @@
+import json
+import math
+import re
 import sqlite3
 import time
 from contextlib import closing
 from datetime import date as date_type
 from datetime import datetime, timezone
+from dataclasses import dataclass
 from email.message import Message
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -21,6 +25,16 @@ AUTOMATIC_DAILY_REQUEST_LIMIT = 240
 MINUTE_REQUEST_LIMIT = 10
 REQUEST_TIMEOUT_SECONDS = 10
 DEFAULT_CACHE_TTL_SECONDS = 30
+RATE_LIMIT_BACKOFF_BASE_SECONDS = 15 * 60
+RATE_LIMIT_BACKOFF_MAX_SECONDS = 6 * 60 * 60
+RATE_LIMIT_HEADERS = (
+    "X-RateLimit-Limit-Month",
+    "X-RateLimit-Remaining-Month",
+    "X-RateLimit-Limit-Min",
+    "X-RateLimit-Remaining-Min",
+    "Retry-After",
+    "Date",
+)
 
 
 class RailRadarError(Exception):
@@ -44,6 +58,51 @@ class RailRadarHTTPError(RailRadarError):
         self.status_code = status_code
         self.endpoint = endpoint
         super().__init__(f"RailRadar returned HTTP {status_code} for {endpoint}")
+
+
+@dataclass(frozen=True)
+class RateLimitBackoff:
+    retry_at: datetime | None
+    blocked_reason: str | None
+    failure_count: int
+    headers: dict[str, str]
+
+    def is_active(self, now: float) -> bool:
+        return bool(self.blocked_reason) or (
+            self.retry_at is not None and self.retry_at.timestamp() > now
+        )
+
+
+class RailRadarRateLimitError(RailRadarHTTPError):
+    def __init__(
+        self,
+        endpoint: str,
+        message: str,
+        backoff: RateLimitBackoff,
+    ) -> None:
+        self.message = message
+        self.backoff = backoff
+        super().__init__(429, endpoint)
+
+    def __str__(self) -> str:
+        return f"RailRadar rate limited {self.endpoint}: {self.message}"
+
+
+class RailRadarNetworkError(RailRadarError):
+    def __init__(self, endpoint: str, message: str) -> None:
+        self.endpoint = endpoint
+        self.message = message
+        super().__init__(f"RailRadar network request failed for {endpoint}: {message}")
+
+
+class RailRadarBackoffActive(RailRadarError):
+    def __init__(self, backoff: RateLimitBackoff) -> None:
+        self.backoff = backoff
+        if backoff.blocked_reason:
+            message = backoff.blocked_reason
+        else:
+            message = f"retry after {backoff.retry_at.isoformat()}"
+        super().__init__(f"RailRadar backoff is active: {message}")
 
 
 def _read_api_key(env_file: Path | None = None) -> str:
@@ -117,6 +176,20 @@ class _PersistentRateLimiter:
                     occurred_at REAL NOT NULL
                 )"""
             )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS railradar_backoff (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    failure_count INTEGER NOT NULL DEFAULT 0,
+                    retry_at REAL,
+                    blocked_reason TEXT,
+                    error_message TEXT,
+                    headers_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at REAL NOT NULL DEFAULT 0
+                )"""
+            )
+            connection.execute(
+                "INSERT OR IGNORE INTO railradar_backoff (id) VALUES (1)"
+            )
             connection.commit()
 
     def _connect(self) -> sqlite3.Connection:
@@ -142,6 +215,10 @@ class _PersistentRateLimiter:
             wait_seconds = 0.0
             with closing(self._connect()) as connection:
                 connection.execute("BEGIN IMMEDIATE")
+                backoff = self._read_backoff(connection)
+                if backoff is not None and backoff.is_active(now):
+                    connection.rollback()
+                    raise RailRadarBackoffActive(backoff)
                 connection.execute(
                     """INSERT OR IGNORE INTO railradar_daily_counts
                        (day, request_count, automatic_count) VALUES (?, 0, 0)""",
@@ -199,6 +276,114 @@ class _PersistentRateLimiter:
                     return
 
             self.sleep(wait_seconds)
+
+    def backoff_status(self) -> RateLimitBackoff | None:
+        now = self.clock()
+        with closing(self._connect()) as connection:
+            backoff = self._read_backoff(connection)
+        if backoff is not None and backoff.is_active(now):
+            return backoff
+        return None
+
+    def record_rate_limit(
+        self,
+        headers: dict[str, str],
+        error_message: str,
+    ) -> RateLimitBackoff:
+        now = self.clock()
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            current = self._read_backoff(connection)
+            failure_count = (current.failure_count if current else 0) + 1
+            retry_after = _parse_retry_after(headers.get("Retry-After"), now)
+            monthly_remaining = _header_integer(
+                headers.get("X-RateLimit-Remaining-Month")
+            )
+            minute_remaining = _header_integer(
+                headers.get("X-RateLimit-Remaining-Min")
+            )
+            blocked_reason: str | None = None
+
+            if retry_after is not None:
+                retry_at = retry_after
+            elif monthly_remaining == 0:
+                retry_at = None
+                blocked_reason = (
+                    "monthly quota exhausted; wait for the next billing period "
+                    "(reset time is not documented)"
+                )
+            elif minute_remaining == 0:
+                response_time = _parse_http_date(headers.get("Date"))
+                reference_time = response_time.timestamp() if response_time else now
+                retry_at = max(
+                    now,
+                    math.floor(reference_time / 60) * 60 + 60,
+                )
+            else:
+                delay = min(
+                    RATE_LIMIT_BACKOFF_BASE_SECONDS * 2 ** (failure_count - 1),
+                    RATE_LIMIT_BACKOFF_MAX_SECONDS,
+                )
+                retry_at = now + delay
+
+            connection.execute(
+                """UPDATE railradar_backoff SET
+                   failure_count = ?, retry_at = ?, blocked_reason = ?,
+                   error_message = ?, headers_json = ?, updated_at = ?
+                   WHERE id = 1""",
+                (
+                    failure_count,
+                    retry_at,
+                    blocked_reason,
+                    error_message[:500],
+                    json.dumps(headers, sort_keys=True),
+                    now,
+                ),
+            )
+            connection.commit()
+        return RateLimitBackoff(
+            retry_at=(
+                datetime.fromtimestamp(retry_at, timezone.utc)
+                if retry_at is not None
+                else None
+            ),
+            blocked_reason=blocked_reason,
+            failure_count=failure_count,
+            headers=headers,
+        )
+
+    def clear_backoff(self) -> None:
+        with closing(self._connect()) as connection:
+            connection.execute(
+                """UPDATE railradar_backoff SET
+                   failure_count = 0, retry_at = NULL, blocked_reason = NULL,
+                   error_message = NULL, headers_json = '{}', updated_at = ?
+                   WHERE id = 1""",
+                (self.clock(),),
+            )
+            connection.commit()
+
+    @staticmethod
+    def _read_backoff(
+        connection: sqlite3.Connection,
+    ) -> RateLimitBackoff | None:
+        row = connection.execute(
+            """SELECT failure_count, retry_at, blocked_reason, headers_json
+               FROM railradar_backoff WHERE id = 1"""
+        ).fetchone()
+        if row is None:
+            return None
+        headers = json.loads(row[3] or "{}")
+        return RateLimitBackoff(
+            retry_at=(
+                datetime.fromtimestamp(row[1], timezone.utc)
+                if row[1] is not None
+                else None
+            ),
+            blocked_reason=row[2],
+            failure_count=row[0],
+            headers=headers,
+        )
 
 
 class RailRadarClient:
@@ -310,7 +495,13 @@ class RailRadarClient:
                 with urlopen(request, timeout=self._timeout_seconds) as response:
                     body = response.read()
             except HTTPError as error:
-                if error.code == 429 or 500 <= error.code < 600:
+                if error.code == 429:
+                    headers = _safe_rate_limit_headers(error.headers, self._api_key)
+                    message = _http_error_message(error, self._api_key)
+                    error.close()
+                    backoff = self._rate_limiter.record_rate_limit(headers, message)
+                    raise RailRadarRateLimitError(endpoint, message, backoff) from None
+                if 500 <= error.code < 600:
                     if attempt < self._max_retries:
                         delay = self._retry_delay(attempt, error.headers)
                         error.close()
@@ -318,12 +509,14 @@ class RailRadarClient:
                         continue
                 error.close()
                 raise RailRadarHTTPError(error.code, endpoint) from None
-            except (URLError, TimeoutError, OSError):
+            except (URLError, TimeoutError, OSError) as error:
                 if attempt < self._max_retries:
                     self._sleep(min(2**attempt, 8))
                     continue
-                raise
+                message = _redact_secret(str(error), self._api_key)
+                raise RailRadarNetworkError(endpoint, message) from None
 
+            self._rate_limiter.clear_backoff()
             if use_cache and self._cache_ttl_seconds:
                 with self._cache_lock:
                     self._cache[endpoint] = (
@@ -336,6 +529,12 @@ class RailRadarClient:
 
     def usage_today(self) -> tuple[int, int]:
         return self._rate_limiter.usage_today()
+
+    def backoff_status(self) -> RateLimitBackoff | None:
+        return self._rate_limiter.backoff_status()
+
+    def clear_backoff(self) -> None:
+        self._rate_limiter.clear_backoff()
 
     @staticmethod
     def _retry_delay(attempt: int, headers: Message | None) -> float:
@@ -352,3 +551,73 @@ class RailRadarClient:
                 except (TypeError, ValueError, OverflowError):
                     pass
         return min(2**attempt, 8)
+
+
+def _safe_rate_limit_headers(
+    headers: Message | None,
+    api_key: str,
+) -> dict[str, str]:
+    if headers is None:
+        return {}
+    return {
+        name: _redact_secret(value.strip(), api_key)[:200]
+        for name in RATE_LIMIT_HEADERS
+        if (value := headers.get(name)) is not None
+    }
+
+
+def _http_error_message(error: HTTPError, api_key: str) -> str:
+    fallback = str(error.reason) if error.reason else "HTTP 429"
+    try:
+        body = error.read(4096)
+        payload = json.loads(body)
+        error_data = payload.get("error") if isinstance(payload, dict) else None
+        message = error_data.get("message") if isinstance(error_data, dict) else None
+        if not isinstance(message, str):
+            message = fallback
+    except (AttributeError, OSError, UnicodeDecodeError, json.JSONDecodeError):
+        message = fallback
+    return _redact_secret(message, api_key)[:500]
+
+
+def _redact_secret(value: str, api_key: str) -> str:
+    value = value.replace(api_key, "[REDACTED]") if api_key else value
+    return re.sub(r"(?i)bearer\s+\S+", "Bearer [REDACTED]", value)
+
+
+def _header_integer(value: str | None) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+def _parse_retry_after(value: str | None, now: float) -> float | None:
+    if value is None:
+        return None
+    try:
+        return now + max(0.0, float(value))
+    except ValueError:
+        retry_time = _parse_http_date(value)
+        return max(now, retry_time.timestamp()) if retry_time else None
+
+
+def _parse_http_date(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        parsed = parsedate_to_datetime(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def clear_persistent_rate_limit_backoff(
+    usage_database: Path | None = None,
+) -> None:
+    database_path = usage_database or PROJECT_ROOT / ".railradar_usage.sqlite3"
+    _PersistentRateLimiter(database_path).clear_backoff()

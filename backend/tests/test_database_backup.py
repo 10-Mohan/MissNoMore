@@ -19,9 +19,10 @@ from app.database_backup import (
     AUTOMATIC_BACKUP_RETENTION,
     DatabaseBackupError,
     backup_database_if_due,
+    backup_database_to_path,
     verify_backup_integrity,
 )
-from collect_delays import run_due_with_backup
+from collect_delays import DueCycleResult, run_due_with_backup
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -97,6 +98,15 @@ class DatabaseBackupTests(unittest.TestCase):
                 now=datetime.fromisoformat("2026-12-05T19:00:00+05:30"),
             )
 
+    def test_explicit_schema_backup_is_verified_and_never_overwritten(self) -> None:
+        destination = self.root / "backups" / "schema" / "before.sqlite3"
+        result = backup_database_to_path(self.database_path, destination)
+
+        self.assertEqual(result, destination)
+        self.assertTrue(verify_backup_integrity(destination))
+        with self.assertRaises(FileExistsError):
+            backup_database_to_path(self.database_path, destination)
+
 
 class DueBackupIntegrationTests(unittest.TestCase):
     def test_backup_failure_does_not_stop_due_collection_or_weather(self) -> None:
@@ -107,7 +117,10 @@ class DueBackupIntegrationTests(unittest.TestCase):
                 "collect_delays.backup_database_if_due",
                 side_effect=DatabaseBackupError("disk unavailable"),
             ),
-            patch("collect_delays.run_due", return_value=0) as run_due,
+            patch(
+                "collect_delays.run_due",
+                return_value=DueCycleResult(0),
+            ) as run_due,
             patch("collect_delays.collect_weather_after_train") as collect_weather,
         ):
             result = run_due_with_backup(client, ["12417"], logger)
@@ -122,7 +135,10 @@ class DueBackupIntegrationTests(unittest.TestCase):
         client = Mock()
         with (
             patch("collect_delays.backup_database_if_due") as backup,
-            patch("collect_delays.run_due", return_value=0) as run_due,
+            patch(
+                "collect_delays.run_due",
+                return_value=DueCycleResult(0),
+            ) as run_due,
             patch("collect_delays.collect_weather_after_train") as collect_weather,
         ):
             result = run_due_with_backup(
@@ -135,6 +151,21 @@ class DueBackupIntegrationTests(unittest.TestCase):
         self.assertEqual(result, 0)
         backup.assert_not_called()
         run_due.assert_called_once_with(client, ["12417"], logger, dry_run=True)
+        collect_weather.assert_not_called()
+
+    def test_stopped_network_cycle_skips_weather_collection(self) -> None:
+        logger = Mock(spec=logging.Logger)
+        with (
+            patch("collect_delays.backup_database_if_due", return_value=None),
+            patch(
+                "collect_delays.run_due",
+                return_value=DueCycleResult(1, "network"),
+            ),
+            patch("collect_delays.collect_weather_after_train") as collect_weather,
+        ):
+            result = run_due_with_backup(Mock(), ["12417"], logger)
+
+        self.assertEqual(result, 1)
         collect_weather.assert_not_called()
 
 

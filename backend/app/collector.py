@@ -488,6 +488,7 @@ class DueRun:
     attempt_count: int
     due: bool
     final_fetch: bool
+    late_catchup: bool = False
 
 
 def _scheduled_datetime(day: str, day_number: int, clock: str) -> datetime:
@@ -626,10 +627,19 @@ def plan_due_runs(
             attempt_count = int(state.get("attempt_count") or 0)
             reported_delay = state.get("reported_delay_minutes")
             run_deadline = _poll_deadline(departure, arrival, reported_delay)
-            if now_ist > run_deadline:
+            late_catchup = bool(state.get("late_catchup_pending"))
+            if attempt_count >= MAX_RUN_REQUESTS:
+                continue
+            if now_ist > run_deadline and not late_catchup:
                 continue
             stored_next_poll = state.get("next_poll_at")
-            if isinstance(stored_next_poll, str):
+            if late_catchup:
+                next_poll = (
+                    datetime.fromisoformat(stored_next_poll)
+                    if isinstance(stored_next_poll, str)
+                    else now_ist
+                )
+            elif isinstance(stored_next_poll, str):
                 next_poll = datetime.fromisoformat(stored_next_poll)
             else:
                 last_attempt = state.get("last_attempt_at") or state.get("last_success_at")
@@ -658,8 +668,10 @@ def plan_due_runs(
                     due_at=next_poll,
                     attempt_count=attempt_count,
                     due=True,
-                    final_fetch=next_poll >= arrival + FINAL_POLL_AFTER_ARRIVAL
+                    final_fetch=late_catchup
+                    or next_poll >= arrival + FINAL_POLL_AFTER_ARRIVAL
                     or now_ist >= arrival + FINAL_POLL_AFTER_ARRIVAL,
+                    late_catchup=late_catchup,
                 )
             )
     return sorted(
@@ -710,6 +722,7 @@ def load_run_states(session: Session) -> dict[tuple[str, str], dict[str, Any]]:
             "next_poll_at": state.next_poll_at,
             "attempt_count": state.attempt_count,
             "reported_delay_minutes": state.reported_delay_minutes,
+            "late_catchup_pending": state.late_catchup_pending,
         }
         for state in session.query(TrainRunState).all()
     }
@@ -733,6 +746,7 @@ def record_run_success(
     state.status = data["status"]
     state.last_success_at = fetched_iso
     state.last_error = None
+    state.late_catchup_pending = False
     response_delay = data.get("delayMinutes")
     if type(response_delay) is int:
         state.reported_delay_minutes = max(
@@ -784,6 +798,8 @@ def record_run_error(
     error: str,
     attempted_at: datetime,
     scheduled_run: DueRun,
+    *,
+    preserve_late_catchup: bool = False,
 ) -> None:
     state = session.get(TrainRunState, (train_number, start_date))
     if state is None:
@@ -791,15 +807,70 @@ def record_run_error(
         session.add(state)
     state.last_attempt_at = attempted_at.astimezone(timezone.utc).isoformat()
     state.last_error = error
-    next_poll = _next_poll_at(
-        scheduled_run.scheduled_departure,
-        scheduled_run.scheduled_arrival,
-        state.attempt_count,
-        attempted_at,
-        state.reported_delay_minutes,
-        attempted_at,
-    )
+    if state.late_catchup_pending and preserve_late_catchup:
+        next_poll = attempted_at + POLL_INTERVAL
+    else:
+        if state.late_catchup_pending:
+            state.late_catchup_pending = False
+        next_poll = _next_poll_at(
+            scheduled_run.scheduled_departure,
+            scheduled_run.scheduled_arrival,
+            state.attempt_count,
+            attempted_at,
+            state.reported_delay_minutes,
+            attempted_at,
+        )
     state.next_poll_at = next_poll.astimezone(timezone.utc).isoformat() if next_poll else None
+    session.commit()
+
+
+def record_run_network_failure(
+    session: Session,
+    run: DueRun,
+    error: str,
+    attempted_at: datetime,
+) -> None:
+    record_run_deferred(session, run, error, attempted_at)
+
+
+def record_run_deferred(
+    session: Session,
+    run: DueRun,
+    error: str,
+    attempted_at: datetime,
+) -> None:
+    state = session.get(TrainRunState, (run.train_number, run.start_date))
+    if state is None:
+        state = TrainRunState(
+            train_number=run.train_number,
+            start_date=run.start_date,
+            attempt_count=0,
+        )
+        session.add(state)
+    state.attempt_count = max(0, state.attempt_count - 1)
+    state.last_attempt_at = attempted_at.astimezone(timezone.utc).isoformat()
+    state.last_error = error
+    state.next_poll_at = (
+        attempted_at + POLL_INTERVAL
+    ).astimezone(timezone.utc).isoformat()
+    session.commit()
+
+
+def queue_late_catchup(
+    session: Session,
+    train_number: str,
+    start_date: str,
+    queued_at: datetime,
+) -> None:
+    state = session.get(TrainRunState, (train_number, start_date))
+    if state is None:
+        raise ValueError(f"No run state exists for {train_number} on {start_date}.")
+    if state.status == "completed":
+        raise ValueError(f"Run {train_number} on {start_date} is already completed.")
+    if state.attempt_count >= MAX_RUN_REQUESTS:
+        raise ValueError(f"Run {train_number} on {start_date} has exhausted its attempts.")
+    state.late_catchup_pending = True
+    state.next_poll_at = queued_at.astimezone(timezone.utc).isoformat()
     session.commit()
 
 
@@ -860,6 +931,13 @@ def create_tables(target_engine: Engine = engine) -> None:
                 text(
                     "ALTER TABLE train_run_states "
                     "ADD COLUMN reported_delay_minutes INTEGER"
+                )
+            )
+        if "late_catchup_pending" not in run_state_columns:
+            connection.execute(
+                text(
+                    "ALTER TABLE train_run_states "
+                    "ADD COLUMN late_catchup_pending BOOLEAN NOT NULL DEFAULT 0"
                 )
             )
         snapshot_migrations = {

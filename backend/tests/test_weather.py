@@ -274,6 +274,77 @@ class WeatherTests(unittest.TestCase):
         logger.error.assert_called_once()
         self.assertIn("train collection is unaffected", logger.error.call_args.args[0])
 
+    def test_weather_failures_retry_after_30_minutes_then_back_off(self) -> None:
+        self._write_station_files()
+        start = datetime.fromisoformat("2026-12-05T12:30:00+00:00")
+        calls: list[int] = []
+
+        def fail_then_succeed(_: Sequence[WeatherStation]) -> bytes:
+            calls.append(1)
+            if len(calls) < 3:
+                raise WeatherCollectionError("temporary DNS failure")
+            return SAMPLE_PATH.read_bytes()
+
+        with collector_instance_lock(self.lock_path):
+            with self.assertRaises(WeatherCollectionError):
+                collect_weather_locked(
+                    database_path=self.database_path,
+                    train_list_path=self.root / "trains.json",
+                    catalog_path=self.root / "train_catalog.json",
+                    stations_path=self.root / "stations.json",
+                    now=start,
+                    fetcher=fail_then_succeed,
+                )
+            skipped = collect_weather_locked(
+                database_path=self.database_path,
+                train_list_path=self.root / "trains.json",
+                catalog_path=self.root / "train_catalog.json",
+                stations_path=self.root / "stations.json",
+                now=start + timedelta(minutes=29),
+                fetcher=fail_then_succeed,
+            )
+            with self.assertRaises(WeatherCollectionError):
+                collect_weather_locked(
+                    database_path=self.database_path,
+                    train_list_path=self.root / "trains.json",
+                    catalog_path=self.root / "train_catalog.json",
+                    stations_path=self.root / "stations.json",
+                    now=start + timedelta(minutes=30),
+                    fetcher=fail_then_succeed,
+                )
+            still_backing_off = collect_weather_locked(
+                database_path=self.database_path,
+                train_list_path=self.root / "trains.json",
+                catalog_path=self.root / "train_catalog.json",
+                stations_path=self.root / "stations.json",
+                now=start + timedelta(minutes=89),
+                fetcher=fail_then_succeed,
+            )
+            success = collect_weather_locked(
+                database_path=self.database_path,
+                train_list_path=self.root / "trains.json",
+                catalog_path=self.root / "train_catalog.json",
+                stations_path=self.root / "stations.json",
+                now=start + timedelta(minutes=90),
+                fetcher=fail_then_succeed,
+            )
+
+        self.assertIsNone(skipped)
+        self.assertIsNone(still_backing_off)
+        self.assertIsNotNone(success)
+        self.assertEqual(len(calls), 3)
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            state = connection.execute(
+                """SELECT consecutive_failures, last_error, next_attempt_at
+                   FROM weather_collection_state WHERE id = 1"""
+            ).fetchone()
+        self.assertEqual(state[0], 0)
+        self.assertIsNone(state[1])
+        self.assertEqual(
+            state[2],
+            (start + timedelta(minutes=90, hours=6)).isoformat(),
+        )
+
     def _write_station_files(self) -> None:
         (self.root / "trains.json").write_text('["12417", "12004"]', encoding="utf-8")
         (self.root / "train_catalog.json").write_text(

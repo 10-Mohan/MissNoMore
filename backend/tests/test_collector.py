@@ -4,7 +4,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -28,11 +28,13 @@ from app.collector import (
     parse_live_response,
     plan_due_runs,
     persist_live_response,
+    queue_late_catchup,
     record_run_success,
     record_run_attempt,
     record_run_error,
+    record_run_network_failure,
 )
-from app.models import RawLiveResponse, TrainSnapshot
+from app.models import RawLiveResponse, TrainRunState, TrainSnapshot
 from app.polling_simulation import simulate_polling
 from app.railradar import RailRadarClient
 from app.snapshot_rebuild import rebuild_snapshots_from_raw
@@ -869,6 +871,109 @@ class CollectorTests(unittest.TestCase):
                 now,
             ),
             [],
+        )
+
+    def test_network_failure_does_not_consume_attempt_and_retries_next_wake(self) -> None:
+        catalog = {
+            "12417": {
+                "runDays": ["mon"],
+                "sourceCode": "PRYJ",
+                "schedule": [
+                    {
+                        "stationCode": "PRYJ",
+                        "departure": "10:00",
+                        "departureDay": 1,
+                    },
+                    {
+                        "stationCode": "NDLS",
+                        "arrival": "18:00",
+                        "arrivalDay": 1,
+                    },
+                ],
+            }
+        }
+        now = datetime.fromisoformat("2026-12-07T11:00:00+05:30")
+        run = plan_due_runs(catalog, ["12417"], {}, now)[0]
+        record_run_attempt(self.session, run, now)
+        record_run_network_failure(
+            self.session,
+            run,
+            "RailRadar network request failed: getaddrinfo failed",
+            now,
+        )
+
+        state = load_run_states(self.session)[("12417", "2026-12-07")]
+        self.assertEqual(state["attempt_count"], 0)
+        self.assertEqual(state["next_poll_at"], "2026-12-07T05:45:00+00:00")
+        self.assertEqual(
+            plan_due_runs(catalog, ["12417"], load_run_states(self.session), now + timedelta(minutes=14)),
+            [],
+        )
+        self.assertEqual(
+            len(
+                plan_due_runs(
+                    catalog,
+                    ["12417"],
+                    load_run_states(self.session),
+                    now + timedelta(minutes=15),
+                )
+            ),
+            1,
+        )
+
+    def test_queued_late_catchup_is_due_after_the_normal_poll_deadline(self) -> None:
+        catalog = {
+            "12417": {
+                "runDays": ["fri"],
+                "sourceCode": "PRYJ",
+                "schedule": [
+                    {
+                        "stationCode": "PRYJ",
+                        "departure": "22:10",
+                        "departureDay": 1,
+                    },
+                    {
+                        "stationCode": "NDLS",
+                        "arrival": "07:15",
+                        "arrivalDay": 2,
+                    },
+                ],
+            }
+        }
+        now = datetime.fromisoformat("2026-12-05T13:20:00+05:30")
+        self.session.add(
+            TrainRunState(
+                train_number="12417",
+                start_date="2026-12-04",
+                status="running",
+                attempt_count=2,
+                last_error="getaddrinfo failed",
+            )
+        )
+        self.session.commit()
+        queue_late_catchup(self.session, "12417", "2026-12-04", now)
+
+        due = plan_due_runs(
+            catalog,
+            ["12417"],
+            load_run_states(self.session),
+            now,
+        )
+        self.assertEqual(len(due), 1)
+        self.assertTrue(due[0].late_catchup)
+        self.assertTrue(due[0].final_fetch)
+
+        record_run_success(
+            self.session,
+            "12417",
+            {"startDate": "2026-12-04", "status": "completed"},
+            now,
+            scheduled_run=due[0],
+        )
+        self.assertFalse(
+            load_run_states(self.session)[("12417", "2026-12-04")][
+                "late_catchup_pending"
+            ]
         )
 
         after_max_delay = datetime.fromisoformat("2026-12-05T19:16:00+05:30")

@@ -114,6 +114,24 @@ day and 10 per rolling minute, retries transient failures, and caches
 successful responses in memory for 30 seconds. Every network attempt,
 including retries, counts toward the local limits.
 
+RailRadar's documented external limits are monthly and per-minute; its docs do
+not specify an external daily quota or a daily reset time. The app's 300/day
+and 240 automatic/day counters are local policy and reset on the Asia/Kolkata
+calendar day. On HTTP 429 the client honors `Retry-After`, uses the documented
+rate-limit headers when available, and persists backoff across collector
+restarts. If the monthly remaining header is zero and no retry time is given,
+it holds requests until manually cleared after confirming the next billing
+period has begun. This local command does not make an API request or reset
+request counters:
+
+```powershell
+py backend\scripts\reset_railradar_backoff.py
+```
+
+See RailRadar's [rate-limit](https://railradar.in/docs/rate-limits) and
+[error](https://railradar.in/docs/errors) documentation for current account
+limits and billing-period status.
+
 The sample script makes one client call for each endpoint and saves the
 unmodified JSON response bodies under `samples/`. It does not interpret the
 responses. The default train and station values are configurable:
@@ -166,7 +184,12 @@ Automatic polling selects at most five runs per wake-up and paces usage toward
 200 requests/day, below the hard automatic cap of 240/day and shared limits of
 300/day and 10/minute. Final-arrival checks are prioritized when pacing or the
 wake-up limit defers runs. Per-run attempts and next-poll times persist across
-restarts.
+restarts. DNS/network failures stop that wake early, preserve the affected
+run's attempt and final-fetch reserve, and retry on the next wake; local request
+quota accounting remains conservative. A RailRadar 429 stops the wake and
+persists a cross-wake backoff. Weather is skipped for a stopped cycle, while an
+ordinary weather failure is tracked separately and retried after 30 minutes,
+with exponential backoff up to six hours.
 
 Dry-run before installing the task:
 
@@ -276,12 +299,12 @@ Run one collection manually:
 py backend\scripts\collect_weather.py
 ```
 
-The existing 15-minute `--due` collector checks whether six hours have elapsed
-since the previous weather attempt and collects weather only when due. It
-shares the collector lock, backs up `fog_mode.db` through SQLite's backup API
-before creating weather tables, and logs weather failures without changing the
-train-collection result. Weather requests do not call RailRadar. No additional
-Task Scheduler task is required.
+The existing 15-minute `--due` collector collects weather only when due, every
+six hours after success. Failed weather requests retry after 30 minutes, with
+exponential backoff up to six hours. It shares the collector lock, backs up
+`fog_mode.db` through SQLite's backup API before weather schema changes, and
+logs weather failures without changing the train-collection result. Weather
+requests do not call RailRadar. No additional Task Scheduler task is required.
 
 `app.weather.join_arrival_with_forecast` joins an arrival event to the latest
 forecast for its scheduled hour fetched strictly before the supplied prediction

@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, LargeBinary, String, UniqueConstraint
+from sqlalchemy import Boolean, Column, Integer, LargeBinary, String, UniqueConstraint
 
 from .database import Base
 
@@ -63,3 +63,9 @@ class TrainRunState(Base):
     next_poll_at = Column(String)
     attempt_count = Column(Integer, nullable=False, default=0, server_default="0")
     reported_delay_minutes = Column(Integer)
+    late_catchup_pending = Column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default="0",
+    )

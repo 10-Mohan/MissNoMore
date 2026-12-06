@@ -2,6 +2,7 @@ import argparse
 import logging
 import sqlite3
 import sys
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -9,6 +10,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 PROJECT_ROOT = BACKEND_DIR.parent
 sys.path.insert(0, str(BACKEND_DIR))
 
+from sqlalchemy import inspect
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
@@ -25,24 +27,40 @@ from app.collector import (
     load_train_numbers,
     plan_due_runs,
     record_run_attempt,
+    record_run_deferred,
     record_run_error,
+    record_run_network_failure,
     record_run_success,
     select_due_runs,
 )
-from app.database import engine
-from app.database_backup import DatabaseBackupError, backup_database_if_due
+from app.database import DATABASE_PATH, engine
+from app.database_backup import (
+    DatabaseBackupError,
+    backup_database_if_due,
+    backup_database_to_path,
+)
 from app.railradar import (
     AUTOMATIC_DAILY_REQUEST_LIMIT,
     DAILY_REQUEST_LIMIT,
     DailyRequestLimitExceeded,
+    RailRadarBackoffActive,
     RailRadarClient,
     RailRadarError,
+    RailRadarNetworkError,
+    RailRadarRateLimitError,
 )
 from app.weather import collect_weather_after_train
 
 LOG_DIR = PROJECT_ROOT / "logs"
 LOG_PATH = LOG_DIR / "collector.log"
 LOCK_PATH = LOG_DIR / "collector.lock"
+MIGRATION_BACKUP_DIR = PROJECT_ROOT / "backups" / "schema-changes"
+
+
+@dataclass(frozen=True)
+class DueCycleResult:
+    exit_code: int
+    stopped_reason: str | None = None
 
 
 def configure_logging() -> logging.Logger:
@@ -58,6 +76,39 @@ def configure_logging() -> logging.Logger:
     logger.addHandler(file_handler)
     logger.addHandler(console_handler)
     return logger
+
+
+def backup_before_train_schema_change() -> Path | None:
+    if not DATABASE_PATH.is_file():
+        return None
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+    required_columns = {
+        "train_run_states": {
+            "attempt_count",
+            "reported_delay_minutes",
+            "late_catchup_pending",
+        },
+        "train_snapshots": {
+            "predicted_arrival",
+            "predicted_arrival_delay",
+            "predicted_departure",
+            "predicted_departure_delay",
+            "predicted_last_updated_at",
+            "predicted_fetched_at",
+        },
+    }
+    for table, columns in required_columns.items():
+        if table in tables and not columns.issubset(
+            {column["name"] for column in inspector.get_columns(table)}
+        ):
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+            backup_path = (
+                MIGRATION_BACKUP_DIR
+                / f"fog_mode_before_collector_schema_{stamp}.sqlite3"
+            )
+            return backup_database_to_path(DATABASE_PATH, backup_path)
+    return None
 
 
 def refresh_catalog(
@@ -86,7 +137,7 @@ def run_due(
     logger: logging.Logger,
     *,
     dry_run: bool = False,
-) -> int:
+) -> DueCycleResult:
     catalog = load_train_catalog(TRAIN_CATALOG_PATH)
     missing_catalog = [number for number in train_numbers if number not in catalog]
     for train_number in missing_catalog:
@@ -102,11 +153,16 @@ def run_due(
         due_runs = plan_due_runs(catalog, train_numbers, states, now)
 
     total_used, automatic_used = client.usage_today()
-    selected = select_due_runs(
-        due_runs,
-        now,
-        automatic_used=automatic_used,
-        total_used=total_used,
+    backoff = client.backoff_status()
+    selected = (
+        []
+        if backoff is not None
+        else select_due_runs(
+            due_runs,
+            now,
+            automatic_used=automatic_used,
+            total_used=total_used,
+        )
     )
     logger.info(
         "Due plan: due=%d selected=%d pace_limit=%d total_used=%d automatic_used=%d",
@@ -146,12 +202,26 @@ def run_due(
             total_used,
             automatic_used,
         )
-        return 1 if missing_catalog else 0
+        return DueCycleResult(
+            1 if missing_catalog else 0,
+            "backoff" if backoff is not None else None,
+        )
+    if backoff is not None:
+        detail = (
+            backoff.blocked_reason
+            if backoff.blocked_reason
+            else f"retry after {backoff.retry_at.isoformat()}"
+        )
+        logger.warning(
+            "RailRadar backoff active; skipping this cycle: %s",
+            detail,
+        )
+        return DueCycleResult(1 if missing_catalog else 0, "backoff")
 
     failures = 0
+    stopped_reason = None
     for run in selected:
         attempted_at = datetime.now(timezone.utc)
-        stop_for_budget = False
         try:
             with session_factory() as session:
                 attempt_number = record_run_attempt(session, run, attempted_at)
@@ -183,6 +253,83 @@ def run_due(
                 run.start_date,
                 data["status"],
             )
+        except RailRadarNetworkError as error:
+            failures += 1
+            logger.error(
+                "Network unavailable; stopping cycle train=%s date=%s: %s",
+                run.train_number,
+                run.start_date,
+                error,
+            )
+            try:
+                with session_factory() as session:
+                    record_run_network_failure(session, run, str(error), attempted_at)
+            except SQLAlchemyError as state_error:
+                logger.error(
+                    "Could not record network failure train=%s date=%s: %s",
+                    run.train_number,
+                    run.start_date,
+                    state_error,
+                )
+            stopped_reason = "network"
+            break
+        except RailRadarRateLimitError as error:
+            failures += 1
+            backoff = error.backoff
+            logger.error(
+                "RailRadar rate limited; stopping cycle train=%s date=%s "
+                "message=%s headers=%s retry_at=%s blocked_reason=%s",
+                run.train_number,
+                run.start_date,
+                error.message,
+                backoff.headers,
+                backoff.retry_at.isoformat() if backoff.retry_at else None,
+                backoff.blocked_reason,
+            )
+            try:
+                with session_factory() as session:
+                    record_run_error(
+                        session,
+                        run.train_number,
+                        run.start_date,
+                        str(error),
+                        attempted_at,
+                        run,
+                        preserve_late_catchup=run.late_catchup,
+                    )
+            except SQLAlchemyError as state_error:
+                logger.error(
+                    "Could not record rate-limit state train=%s date=%s: %s",
+                    run.train_number,
+                    run.start_date,
+                    state_error,
+                )
+            stopped_reason = "rate-limit"
+            break
+        except (RailRadarBackoffActive, DailyRequestLimitExceeded) as error:
+            failures += 1
+            logger.warning(
+                "Request not sent; stopping cycle train=%s date=%s: %s",
+                run.train_number,
+                run.start_date,
+                error,
+            )
+            try:
+                with session_factory() as session:
+                    record_run_deferred(session, run, str(error), attempted_at)
+            except SQLAlchemyError as state_error:
+                logger.error(
+                    "Could not defer run train=%s date=%s: %s",
+                    run.train_number,
+                    run.start_date,
+                    state_error,
+                )
+            stopped_reason = (
+                "backoff"
+                if isinstance(error, RailRadarBackoffActive)
+                else "budget"
+            )
+            break
         except (
             OSError,
             ValueError,
@@ -190,7 +337,6 @@ def run_due(
             SQLAlchemyError,
         ) as error:
             failures += 1
-            stop_for_budget = isinstance(error, DailyRequestLimitExceeded)
             logger.error(
                 "Collection failed train=%s date=%s: %s",
                 run.train_number,
@@ -214,9 +360,10 @@ def run_due(
                     run.start_date,
                     state_error,
                 )
-        if stop_for_budget:
-            break
-    return 1 if failures or missing_catalog else 0
+    return DueCycleResult(
+        1 if failures or missing_catalog else 0,
+        stopped_reason,
+    )
 
 
 def run_due_with_backup(
@@ -237,10 +384,15 @@ def run_due_with_backup(
                 error,
             )
 
-    result = run_due(client, train_numbers, logger, dry_run=dry_run)
-    if not dry_run:
+    outcome = run_due(client, train_numbers, logger, dry_run=dry_run)
+    if not dry_run and outcome.stopped_reason is None:
         collect_weather_after_train(logger)
-    return result
+    elif not dry_run:
+        logger.info(
+            "Weather fetch skipped because the collector cycle stopped: %s",
+            outcome.stopped_reason,
+        )
+    return outcome.exit_code
 
 
 def main() -> int:
@@ -276,6 +428,9 @@ def main() -> int:
     try:
         with collector_instance_lock(LOCK_PATH):
             train_numbers = load_train_numbers(TRAIN_LIST_PATH)
+            migration_backup = backup_before_train_schema_change()
+            if migration_backup is not None:
+                logger.info("Database schema backup created: %s", migration_backup)
             create_tables(engine)
             client = RailRadarClient(max_retries=0 if args.due else 2)
             if args.refresh_catalog:
@@ -320,7 +475,14 @@ def main() -> int:
                     failures += 1
                     logger.error("Collection failed train=%s: %s", train_number, error)
             return 1 if failures else 0
-    except (OSError, ValueError, RuntimeError, RailRadarError, SQLAlchemyError) as error:
+    except (
+        DatabaseBackupError,
+        OSError,
+        ValueError,
+        RuntimeError,
+        RailRadarError,
+        SQLAlchemyError,
+    ) as error:
         logger.error("Collector stopped: %s", error)
         return 1
 
