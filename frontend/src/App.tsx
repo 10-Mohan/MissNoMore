@@ -780,9 +780,9 @@ export default function App() {
   return (
     <main className="app-shell">
       <header className="site-header">
-        <a className="brand" href="/" aria-label="Fog Mode home">
-          <span className="brand-mark" aria-hidden="true">F</span>
-          <span>Fog Mode</span>
+        <a className="brand" href="/" aria-label="MissNoMore home">
+          <span className="brand-mark" aria-hidden="true">M</span>
+          <span>MissNoMore</span>
         </a>
         <p className="header-note">North India · train connection check</p>
       </header>
@@ -981,7 +981,7 @@ export default function App() {
       </div>
 
       <footer className="site-footer">
-        Fog Mode uses local observed data and cached train schedules. Predictions
+        MissNoMore uses local observed data and cached train schedules. Predictions
         are estimates, not guarantees.
       </footer>
     </main>

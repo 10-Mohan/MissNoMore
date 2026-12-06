@@ -17,7 +17,7 @@ from .connection_checker import JourneyValidationError, check_journey
 from .database import DATABASE_PATH
 from .delay_predictor import PredictionInputError, predict_delay
 
-app = FastAPI(title="Fog Mode")
+app = FastAPI(title="MissNoMore")
 
 
 class TrackedStation(BaseModel):
