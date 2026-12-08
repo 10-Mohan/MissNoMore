@@ -130,3 +130,28 @@ Train data comes from RailRadar and is subject to its [terms](https://railradar.
 ## Author
 
 Mohan Kumbar
+
+## Run on AWS (SAM CLI, no AWS account needed)
+
+MissNoMore's demo API runs as an AWS Lambda function behind API Gateway, using the open-source **AWS SAM CLI** locally. All data is fictional.
+
+Requirements: Docker Desktop (running) and [AWS SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html).
+
+1. Terminal 1 - start the Lambda API:
+```
+   cd aws
+   sam build
+   sam local start-api --port 8000
+   ```
+
+2. Terminal 2 - start the frontend:
+
+   ```
+   cd frontend
+   npm install
+   npm run dev
+   ```
+
+3. Open the printed link. Try train 90001 (RVT to HCJ), then 90004 (HCJ to SNV).
+
+The same template deploys to a real AWS account with `sam deploy --guided` (Lambda + API Gateway).
