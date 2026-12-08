@@ -1,0 +1,31 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: MissNoMore demo API (fictional data) - runs locally with AWS SAM CLI, deployable to Lambda + API Gateway.
+
+Globals:
+  Function:
+    Timeout: 10
+    MemorySize: 128
+
+Resources:
+  MissNoMoreDemoFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: demo_api/
+      Handler: app.lambda_handler
+      Runtime: python3.13
+      Events:
+        Health:
+          Type: Api
+          Properties: { Path: /health, Method: get }
+        TrackedTrains:
+          Type: Api
+          Properties: { Path: /tracked-trains, Method: get }
+        CheckJourney:
+          Type: Api
+          Properties: { Path: /check-journey, Method: post }
+
+Outputs:
+  ApiUrl:
+    Description: API Gateway endpoint
+    Value: !Sub "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/"

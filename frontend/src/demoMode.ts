@@ -10,8 +10,30 @@ function json(body: unknown, status = 200): Response {
   });
 }
 
+function showBanner(): void {
+  if (document.getElementById("demo-banner")) return;
+  const bar = document.createElement("div");
+  bar.id = "demo-banner";
+  bar.textContent = "Demo mode — fictional trains and made-up data. Not real train information.";
+  bar.style.cssText =
+    "position:fixed;top:0;left:0;right:0;z-index:9999;padding:8px 16px;text-align:center;" +
+    "font:600 13px system-ui,sans-serif;background:#fef3c7;color:#78350f;border-bottom:1px solid #f59e0b";
+  document.body.appendChild(bar);
+  document.body.style.paddingTop = "36px";
+}
+
 export function installDemoMode(): void {
-  if (!isDemoMode) return;
+  if (!isDemoMode) {
+    // Real API path: show the banner only if the API itself says it serves demo data
+    // (for example the AWS SAM / Lambda demo API).
+    fetch("/api/health")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        if (j && j.mode === "demo") showBanner();
+      })
+      .catch(() => {});
+    return;
+  }
 
   const realFetch = window.fetch.bind(window);
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -29,11 +51,5 @@ export function installDemoMode(): void {
     return realFetch(input, init);
   };
 
-  const bar = document.createElement("div");
-  bar.textContent = "Demo mode — fictional trains and made-up data. Not real train information.";
-  bar.style.cssText =
-    "position:fixed;top:0;left:0;right:0;z-index:9999;padding:8px 16px;text-align:center;" +
-    "font:600 13px system-ui,sans-serif;background:#fef3c7;color:#78350f;border-bottom:1px solid #f59e0b";
-  document.body.appendChild(bar);
-  document.body.style.paddingTop = "36px";
+  showBanner();
 }

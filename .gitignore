@@ -43,3 +43,5 @@ __pycache__/
 .cache/
 .coverage
 htmlcov/
+
+.aws-sam/
